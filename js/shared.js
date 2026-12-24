@@ -58,7 +58,7 @@ function createShared(E) {
 
   // ------------------------------------------------------------------ 並列計算
   const createPool = () => {
-    const n = Math.max(1, Math.min(12, (navigator.hardwareConcurrency || 4) - 1)); let ws = null, id = 0; const wait = new Map();
+    const n = Math.max(1, Math.min(24, (navigator.hardwareConcurrency || 4) - 1)); let ws = null, id = 0; const wait = new Map();
     function start() {
       if (ws) return;
       const src = `const E=(${createEngine.toString()})();${typeof createExplorer === 'function' ? `Object.assign(E.jobs,(${createExplorer.toString()})(E).jobs);` : ''}onmessage=e=>{const{id,job,arg}=e.data;try{postMessage({id,r:E.jobs[job](arg)})}catch(x){postMessage({id,e:x.message})}}`;

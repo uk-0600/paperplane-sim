@@ -106,27 +106,27 @@ function createExplorer(E) {
   function tuner(H, ctx) {
     const d = H.d, C = combos(d.clips), len = d.clips.len, lo = H.clip[0] + len / 2, hi = Math.max(lo, H.clip[1] - len / 2), T = d.parts.filter(p => H.trim.includes(p.id)), rng = !T.length ? [-30, 8] : T[0].id === 'canard' ? [-2, 14] : [-10, 5], e = clone(d);
     Object.assign(e.clips, { small: 0, large: 0, jumbo: 0 }); const v = E.buildVehicle(e, 'fast'), M0 = v.mass.m * 1000, x0 = -v.mass.cg[0] * 1000, np = E.neutralPoint(v, 0, 4).xnp, c = v.ref.c * 1000;
-    return t => { // 重心は迎角 0° の空力中心から決める。釣り合う迎角での安定余裕はこれより大きくなりやすいので、狙いは下限より下からにする
+    const make = t => { // 重心は迎角 0° の空力中心から決める。釣り合う迎角での安定余裕はこれより大きくなりやすいので、狙いは下限より下からにする
       const q = clone(d), a = ctx.con.smMin - 30, sm = a + (ctx.con.smMax - a) * t[2], xg = np - sm / 100 * c, tr = +(rng[0] + (rng[1] - rng[0]) * t[1]).toFixed(2);
       const need = x0 > xg ? (xg > lo ? M0 * (x0 - xg) / (xg - lo) : 1e9) : hi > xg ? M0 * (xg - x0) / (hi - xg) : 1e9, mx = C[C.length - 1].m, mt = Math.min(need, mx) + Math.max(0, mx - need) * t[3] ** 2; // この重心に置ける、いちばん軽い組み合わせから上
       const g = C.find(z => z.m >= mt - 1e-9) || C[C.length - 1]; Object.assign(q.clips, { small: g.s, large: g.l, jumbo: g.j, x: +(clamp((xg * (M0 + g.m) - M0 * x0) / g.m, lo, hi) - len / 2).toFixed(2), z: 0 });
       q.launch.elev = +(-90 + 90 * t[0]).toFixed(2); for (const p of q.parts) if (H.trim.includes(p.id)) p.place.incidence = +(p.place.incidence + tr).toFixed(2); else if (!T.length && E.isS(p)) for (const l of p.lines) if (l.type === 'hinge') l.angle = tr;
       return q;
-    };
+    }; return Object.assign(make, { veh: v });
   }
-  function strong(d) { // 主翼の強度とたわみの罰則（強度余裕 2 倍、たわみは翼幅の 8% まで）
-    const v = E.buildVehicle(d, 'fast'), t = E.findTrim(v); if (!t) return 0; const f = E.simulate(v, { lite: true, coarse: true }), s = E.structure(v, t, Math.max(1, f.nMax));
+  function strong(d, f) { // f: E.evaluate の結果（keep つき）。主翼の強度とたわみの罰則（強度余裕 2 倍、たわみは翼幅の 8% まで）
+    if (!f.trim) return 0; const s = E.structure(f.veh, f.trim, Math.max(1, f.nMax));
     return 3 * Math.max(0, 2 - s.safety) + 40 * Math.max(0, s.deflection / (E.extents(d).span || 1) - 0.08);
   }
   /* 1つの形を評価する。t0 がなければ釣り合わせを全範囲から、あればその近くだけを探す */
   function trial({ c, u, t0, ctx }) {
     const bad = { s: -1e3 }; let H; try { H = shape(c, u, ctx); } catch { return bad; } if (!H) return bad;
     let make; try { make = tuner(H, ctx); } catch { return bad; }
-    const o = { con: ctx.con, quality: 'fast' }, ev = t => { let q; try { q = make(t); } catch { return bad; } const r = E.evaluate(q, { ...o, robust: 0 }); return { s: r.error ? -1e3 : -r.cost, t, q }; }, r = E.rng(hash(c, Math.round(u[0] * 1e4), Math.round(u[1] * 1e4)));
+    const o = { con: ctx.con, quality: 'fast', veh: make.veh }; let top = -1e3; const ev = t => { let q; try { q = make(t); } catch { return bad; } const r = E.evaluate(q, { ...o, robust: 0, floor: top }), s = r.error ? -1e3 : -r.cost; if (s > top) top = s; return { s, t, q }; }, r = E.rng(hash(c, Math.round(u[0] * 1e4), Math.round(u[1] * 1e4)));
     let b = t0 ? ev(t0) : bad; if (!t0) { const n = 16, P = Array.from({ length: NT }, () => { const a = Array.from({ length: n }, (_, i) => i); for (let i = n - 1; i > 0; i--) { const m = Math.floor(r.u() * (i + 1)); [a[i], a[m]] = [a[m], a[i]]; } return a; }); for (let i = 0; i < n; i++) { const q = ev(P.map(a => (a[i] + r.u()) / n)); if (q.s > b.s) b = q; } }
     if (!b.t) return bad; let sg = t0 ? 0.06 : 0.15; for (let i = 0; i < (t0 ? 10 : 20); i++) { const q = ev(b.t.map(v => clamp(v + sg * r.n(), 0, 1))); if (q.s > b.s) { b = q; sg *= 1.2; } else sg *= 0.9; }
     if (!(b.s > -5)) return { s: b.s };
-    const f = E.evaluate(b.q, { ...o, robust: ctx.robust, sigmas: ctx.sigmas }); if (f.error) return bad; let p = 0; try { p = strong(b.q); } catch { return bad; }
+    const f = E.evaluate(b.q, { ...o, robust: ctx.robust, sigmas: ctx.sigmas, keep: true }); if (f.error) return bad; let p = 0; try { p = strong(b.q, f); } catch { return bad; }
     return { s: +(-f.cost - p).toFixed(4), t: b.t.map(v => +v.toFixed(4)), dist: +f.distance.toFixed(3), mean: +f.mean.toFixed(3), sd: +f.sd.toFixed(3), sm: +f.sm.toFixed(1), mass: +f.mass.toFixed(2), pen: +(f.pen + p).toFixed(3) };
   }
   const design = (c, rec, ctx) => tuner(shape(c, rec.u, ctx), ctx)(rec.t); // 記録から機体を作り直す

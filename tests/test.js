@@ -234,6 +234,13 @@ console.log('--- 全形状の探索');
   check(`${n}機の無作為な形のうち、部品が離れたもの`, bad, 0, 0); check('　輪郭がねじれたもの', twist, 0, 0); check('　最も離れた2点間の最大 [mm]', big, 190, 10); check('　保存と読み込みで形が変わらないもの', same, n, 0);
   const u = X.sample(98, 1), r = X.trial({ c: 98, u, t0: null, ctx }), d = X.design(98, { ...r, u }, ctx); check('複葉（2段）: 記録から作り直した機体の飛距離 [m]', E.simulate(E.buildVehicle(d, 'fast'), { lite: true, coarse: true }).distance, r.dist, 1e-3);
   { let n = 0, ng = 0; for (let c = 0; c < 360; c += 18) for (let i = 0; i < 6; i++) { const u = X.sample(c, i), H = X.shape(c, u, ctx); if (!H || !H.d.parts.some(p => p.type === 'body')) continue; n++; try { X.design(c, { u, t: [0.5, 0.5, 0.5, 0.5] }, ctx); } catch { ng++; } } check(`尾翼がなく胴体のある ${n} 機のうち、釣り合わせられないもの`, n > 10 ? ng : -1, 0, 0); }
+  { // 高速化のための近道が、結果を変えないこと
+    let d1 = 0, d2 = 0, n = 0; for (let c = 5; c < 450; c += 37) {
+      const u = X.sample(c, 1); if (!X.shape(c, u, ctx)) continue; const a = X.design(c, { u, t: [0.4, 0.3, 0.6, 0.2] }, ctx), v = E.buildVehicle(a, 'fast'), far = E.simulate(v, { lite: true }); n++;
+      const w = E.buildVehicle(a, 'fast'); w.sym = null; d1 = Math.max(d1, Math.abs(E.simulate(w, { lite: true }).distance - far.distance));
+      const b = E.perturb(X.design(c, { u, t: [0.6, 0.7, 0.4, 0.5] }, ctx), E.SIGMAS, c), y = E.simulate(E.buildVehicle(b, 'fast'), { lite: true }).distance, z = E.simulate(E.rebuild(v, b), { lite: true }).distance; d2 = Math.max(d2, Math.abs(y - z));
+    }
+    check(`左右対称な飛行を右半分だけで計算したときの差（${n} 機） [m]`, d1, 0, 1e-6); check('　形の計算を使い回して作り直した機体との差 [m]', d2, 0, 1e-6); }
   { const Q = X.start(ctx, { w: ['mono', 'bi'] }); check('主翼の選択（2 × 平面形5 × 尾翼18）', X.active(Q).length, 180, 0);
     const P = X.start(ctx), good = X.CATS.findIndex(q => q.w === 0 && q.p === 2 && q.t === 0), lone = X.CATS.findIndex(q => q.w === 4 && q.p === 0 && q.t === 16); P.round = 8;
     P.cells.forEach((q, c) => { q.n = 8; const near = X.CATS[c].w === 0 && X.CATS[c].p === 2; q.r = { u: [], t: [], pen: 0, s: c === good ? 0.8 : near ? 6 : c === lone ? 1.2 : 1 }; });

@@ -254,37 +254,40 @@ function createEngine() {
     let th = s.theta - 4 * s.camber * (1 - 2 * xi); for (const h of s.def) th += h.a * flapShare(h.frac, s.nc, Math.round(xi * s.nc - 0.75)) * flapGain(h.frac, s.nc); return th;
   }
   function solveLattice(L, strips) {
-    const { pan, N, LU, piv, W } = L, g = [];
+    const { pan, N, LU, piv, W } = L;
     const kin = (b, r) => { // 単位運動のとき点 r が感じる気流 = -(v + ω×r)
       const e = [0, 0, 0];
       if (b < 3) { e[b] = -1; return e; }
       e[b - 3] = 1; return cross(r, e);
     };
-    for (let b = 0; b < 6; b++) {
-      const rhs = new Float64Array(N);
-      for (let i = 0; i < N; i++) {
-        const s = strips[pan[i].si], xi = pan[i].xi;
-        const th = panelAngle(s, xi), c = Math.cos(th);
-        rhs[i] = -dot(kin(b, pan[i].cp), [-Math.sin(th), s.n0[1] * c, s.n0[2] * c]);
+    /* 6つの基底解: 循環 g と、格子の中点の気流 V。sel に入る格子だけを、面の角度 th（der が真なら th での微分）で風が当たるものとして解く */
+    const solve = (th, sel, der) => {
+      const g = new Float64Array(6 * N), V = new Float64Array(18 * N), rhs = new Float64Array(N);
+      for (let b = 0; b < 6; b++) {
+        for (let i = 0; i < N; i++) { rhs[i] = 0; if (sel && !sel(i)) continue; const s = strips[pan[i].si], a = th[i] + (der ? Math.PI / 2 : 0), c = Math.cos(a); rhs[i] = -dot(kin(b, pan[i].cp), [-Math.sin(a), s.n0[1] * c, s.n0[2] * c]); }
+        luSolve(LU, piv, rhs, N); g.set(rhs, b * N);
       }
-      g.push(luSolve(LU, piv, rhs, N));
+      for (let i = 0; i < N; i++) {
+        const w = 3 * i * N; for (let b = 0; b < 6; b++) { let x = 0, y = 0, z = 0; for (let j = 0, t = w, k = b * N; j < N; j++, t += 3, k++) { const q = g[k]; x += W[t] * q; y += W[t + 1] * q; z += W[t + 2] * q; } const o = 18 * i + 3 * b; V[o] = x; V[o + 1] = y; V[o + 2] = z; }
+      }
+      return { g, V };
+    };
+    const th = pan.map(p => panelAngle(strips[p.si], p.xi));
+    /* 角度を δ だけ変えた面の右辺は cosδ·R + sinδ·R' と書ける（R' は微分）。面のまとまりごとに R と R' の解を一度だけ求めておけば、
+     * 取付角やねじれ差だけを変えた機体は、解き直さずに足し合わせで正確に求まる。舵のように格子ごとに違う変わり方をしたときは解き直す */
+    if (!L.th) { L.th = th; L.base = solve(th); L.grp = new Map(); L.id = pan.map(p => { const s = strips[p.si]; return s.main ? (s.part < 0 ? -2 : -1) : s.surf; }); }
+    const dl = new Map(); let ok = true; for (let i = 0; i < N && ok; i++) { const d = th[i] - L.th[i], q = dl.get(L.id[i]); if (q === undefined) dl.set(L.id[i], d); else if (Math.abs(q - d) > 1e-12) ok = false; }
+    let { g, V } = L.base;
+    if (!ok) ({ g, V } = solve(th)); else if ([...dl.values()].some(d => Math.abs(d) > 1e-15)) {
+      g = g.slice(); V = V.slice();
+      for (const [k, d] of dl) if (Math.abs(d) > 1e-15) { let q = L.grp.get(k); if (!q) { const sel = i => L.id[i] === k; q = [solve(L.th, sel, false), solve(L.th, sel, true)]; L.grp.set(k, q); } const c = Math.cos(d) - 1, s = Math.sin(d), [A, B] = q; for (let i = 0; i < 6 * N; i++) g[i] += c * A.g[i] + s * B.g[i]; for (let i = 0; i < 18 * N; i++) V[i] += c * A.V[i] + s * B.V[i]; }
     }
     for (const s of strips) { s.T = new Float64Array(126); s.g = new Float64Array(6); }
-    const V = [];
     for (let i = 0; i < N; i++) {
-      const p = pan[i], s = strips[p.si];
+      const p = pan[i], s = strips[p.si], T = s.T, [lx, ly, lz] = p.l, [mx, my, mz] = p.m;
       for (let b = 0; b < 6; b++) {
-        const v = kin(b, p.m), gb = g[b];
-        let x = v[0], y = v[1], z = v[2];
-        for (let j = 0, t = 3 * i * N; j < N; j++, t += 3) { x += W[t] * gb[j]; y += W[t + 1] * gb[j]; z += W[t + 2] * gb[j]; }
-        V[b] = [x, y, z]; s.g[b] += gb[i];
-      }
-      for (let b = 0; b < 6; b++) {
-        const f = cross(V[b], p.l), m = cross(p.m, f);
-        for (let a = 0; a < 6; a++) {
-          const ga = g[a][i], k = PK[a][b];
-          for (let c = 0; c < 3; c++) { s.T[c * 21 + k] += ga * f[c]; s.T[(c + 3) * 21 + k] += ga * m[c]; }
-        }
+        const e = kin(b, p.m), o = 18 * i + 3 * b, vx = e[0] + V[o], vy = e[1] + V[o + 1], vz = e[2] + V[o + 2], fx = vy * lz - vz * ly, fy = vz * lx - vx * lz, fz = vx * ly - vy * lx, tx = my * fz - mz * fy, ty = mz * fx - mx * fz, tz = mx * fy - my * fx; s.g[b] += g[b * N + i];
+        for (let a = 0; a < 6; a++) { const q = g[a * N + i], k = PK[a][b]; T[k] += q * fx; T[21 + k] += q * fy; T[42 + k] += q * fz; T[63 + k] += q * tx; T[84 + k] += q * ty; T[105 + k] += q * tz; }
       }
     }
     const T = new Float64Array(126);
@@ -433,10 +436,8 @@ function createEngine() {
     return { P, forces };
   }
 
-  function buildVehicle(d, quality) {
-    validate(d);
-    const strips = buildStrips(d, quality), trimErr = d.cal.dTail + d.error.tail, hasTail = active(d, 'tail').length > 0;
-    if (!strips.length) throw new Error('面の輪郭を確認してください');
+  function setAngles(d, strips) { // 翼素ごとの取付角・舵・断面の特性
+    const trimErr = d.cal.dTail + d.error.tail, hasTail = active(d, 'tail').length > 0;
     for (const s of strips) {
       const p = s.p, [v0, v1] = vRange(p), tip = Math.max(Math.abs(v0), Math.abs(v1)), side = s.part || Math.sign(s.mid[1]), thin = p.profile === 'plate';
       // suction: 前縁吸引力の回復率（薄い平板ほど前縁剥離で失われ、圧力抗力になる）
@@ -451,11 +452,36 @@ function createEngine() {
       s.lr = s.v11 = null; s.camber0 = s.camber;
       if (isLow(d) && p.profile !== 'airfoil') { lowRe(s, d.cal.clMaxScale); if (d.engine === 'lowre11') lowRe11(s, d.cal.clMaxScale); }
     }
+  }
+  /* 左右対称な機体か。対称なら、横すべりも横の回転もない飛行は右半分だけで計算できる（half: 右の翼素, mid: 中央の垂直な翼素） */
+  function mirrored(d, strips, cg) {
+    if (Math.abs(cg[1]) > 1e-12 || (d.extras || []).some(e => e.mass > 0 && e.y) || d.parts.some(p => p.enabled && !isS(p) && !p.mirror && (p.from[1] || p.to[1]))) return null;
+    const half = [], mid = [], flat = s => Math.abs(s.theta) < 1e-15 && !s.camber && s.def.every(h => !h.a);
+    for (let i = 0; i < strips.length; i++) {
+      const s = strips[i], q = strips[i + 1]; if (!s.part) { if (Math.abs(s.A[1]) > 1e-12 || Math.abs(s.B[1]) > 1e-12 || !flat(s)) return null; mid.push(i); continue; }
+      if (s.part !== 1 || !q || q.part !== -1 || q.surf !== s.surf || q.v !== s.v || Math.abs(q.theta - s.theta) > 1e-15 || q.def.length !== s.def.length || s.def.some((h, j) => h.a !== q.def[j].a)) return null; half.push(i++);
+    }
+    return { half, mid };
+  }
+  function buildVehicle(d, quality) {
+    validate(d);
+    const strips = buildStrips(d, quality);
+    if (!strips.length) throw new Error('面の輪郭を確認してください');
+    setAngles(d, strips);
     // 影響行列は平面形だけに依存する。取付角やキャンバーだけ変えた場合は使い回す
     const key = JSON.stringify(quality) + strips.map(s => [s.surf, s.nc, s.A, s.B, s.ca, s.cb].join()).join(';');
     if (cache.key !== key) cache = { key, L: buildLattice(strips) };
     const T = solveLattice(cache.L, strips), mass = massProps(d, strips), at = air(d.env);
 
+    const { ref, ar } = planform(d, strips);
+    return assemble(d, strips, T, mass, at, ref, ar, cache.L, fuselageModel(d));
+  }
+  /* 形が同じで、取付角・舵・クリップ・投下条件・誤差だけが違う機体を、veh の形の計算を使い回して作る。veh の翼素を書き換えるので、前に作った機体の翼素（strips）は読めなくなる */
+  function rebuild(veh, d) {
+    const { strips, lattice: L } = veh; for (const s of strips) { const p = d.parts[s.surf]; for (const h of s.hinges) h.l = p.lines[s.p.lines.indexOf(h.l)]; s.p = p; }
+    setAngles(d, strips); return assemble(d, strips, solveLattice(L, strips), massProps(d, strips), air(d.env), veh.ref, veh.ar, L, veh.fus);
+  }
+  function planform(d, strips) {
     let S = 0, c2 = 0, span = 0;
     for (const s of strips) if (s.main) { const a = s.area * Math.abs(s.s[1]); S += a; c2 += a * s.c; span = Math.max(span, 2 * Math.abs(s.A[1]), 2 * Math.abs(s.B[1])); }
     const ref = { S, b: span, c: c2 / S, AR: span * span / S };
@@ -467,6 +493,9 @@ function createEngine() {
       return L * L / A;
     });
 
+    return { ref, ar };
+  }
+  function assemble(d, strips, T, mass, at, ref, ar, lattice, fus) {
     // 剛体 + 付加質量（翼素法線方向 ρπc²/4 と有限翼幅補正）
     const M6 = new Float64Array(36), cg = mass.cg;
     for (let i = 0; i < 3; i++) { M6[i * 7] = mass.m; for (let j = 0; j < 3; j++) M6[(i + 3) * 6 + j + 3] = mass.I[i * 3 + j]; }
@@ -478,7 +507,7 @@ function createEngine() {
       for (let a = 0; a < 6; a++) for (let b = 0; b < 6; b++) M6[a * 6 + b] += ma * j[a] * j[b];
     }
     const dyn = d.engine === 'dyn' && (d.cal.tauSep > 0.01 || d.cal.tauLag > 0.01) ? { sep: Math.max(0, d.cal.tauSep), lag: Math.max(0, d.cal.tauLag) } : null;
-    return { d, strips, T, mass, air: at, ref, ar, added, Minv: invert(M6, 6), lattice: cache.L, fus: fuselageModel(d), dyn, live: null, pack: packStrips(strips, ar) };
+    return { d, strips, T, mass, air: at, ref, ar, added, Minv: invert(M6, 6), lattice, fus, dyn, live: null, pack: packStrips(strips, ar), sym: dyn ? null : mirrored(d, strips, cg) };
   }
 
   function fuselageModel(d) { // 棒ごとの空気力モデル。主翼台は、いちばん長い胴体の摩擦と前面抵抗に加える
@@ -509,10 +538,13 @@ function createEngine() {
     X[3] = p; X[4] = q; X[5] = r;
     const V = Math.sqrt(v0 * v0 + v1 * v1 + v2 * v2) + 1e-9;
     for (let a = 0, k = 0; a < 6; a++) for (let b = a; b < 6; b++) Q[k++] = rho * X[a] * X[b]; // 対角外の2倍は T 側で合算済み
-    let F0 = quad(T, 0), F1 = quad(T, 21), F2 = quad(T, 42), F3 = quad(T, 63), F4 = quad(T, 84), F5 = quad(T, 105);
-    let Di = -(F0 * v0 + F1 * v1 + F2 * v2) / V, stallA = 0, wingA = 0;
+    const sym = veh.sym && !live && !(info && info.strips) && Math.abs(v1) < 1e-9 && Math.abs(p) < 1e-9 && Math.abs(r) < 1e-9 ? veh.sym : null, nh = sym ? sym.half.length : 0, nn = sym ? nh + sym.mid.length : n; // 左右対称な飛行なら、右半分を2倍する
+    const L0 = quad(T, 0), L1 = sym ? 0 : quad(T, 21), L2 = quad(T, 42), L3 = sym ? 0 : quad(T, 63), L4 = quad(T, 84), L5 = sym ? 0 : quad(T, 105); let F0 = 0, F1 = 0, F2 = 0, F3 = 0, F4 = 0, F5 = 0;
+    let Di = -(L0 * v0 + L1 * v1 + L2 * v2) / V, stallA = 0, wingA = 0;
     const cs = veh.d.cal.cdScale, dy = veh.dyn, shift = veh.d.engine === 'lowre11' ? (veh.d.cal.cp || 0) / 100 : 0;
-    for (let i = 0; i < n; i++) {
+    for (let u = 0; u <= nn; u++) {
+      if (sym && u === nh) { F0 *= 2; F2 *= 2; F4 *= 2; stallA *= 2; wingA *= 2; } if (u === nn) break;
+      const i = !sym ? u : u < nh ? sym.half[u] : sym.mid[u - nh];
       const o = i * PS.size, cx = P[o], cy = P[o + 1], cz = P[o + 2], ny = P[o + 3], nz = P[o + 4], area = P[o + 5], c = P[o + 6], clP = P[o + 7], clN = P[o + 8], low = P[o + 17] === 1, main = P[o + 26] === 1, v11 = P[o + PS.v11] === 1, sw = v11 ? 0.12 : 0.06, g = o + PS.g;
       const vx = x0 + q * cz - r * cy, vy = x1 + r * cx - p * cz, vz = x2 + p * cy - q * cx;
       const un = -(vy * ny + vz * nz), Vs = Math.sqrt(vx * vx + un * un) + 1e-6, qS = 0.5 * rho * Vs * Vs * area;
@@ -563,6 +595,7 @@ function createEngine() {
       if (main) wingA += area;
       if (info && info.strips) { const s = veh.strips[i]; info.strips.push({ surf: s.surf, main: s.main, part: s.part, y: cy, z: -cz, c, cl: cl * (1 - sg), cd, Re, sg, load: 0.5 * rho * Vs * Vs * c * cl }); }
     }
+    F0 += L0; F2 += L2; F4 += L4; if (sym) F1 = F3 = F5 = 0; else { F1 += L1; F3 += L3; F5 += L5; }
     Di *= 1 - Math.min(1, stallA / wingA); // 失速した部分は循環を失うので、誘導抗力もその割合だけ除く
     if (h !== null && v0 > 0 && Di > 0) { // 地面効果: 誘導抗力を φ=(16h/b)²/(1+(16h/b)²) 倍に低減
       const t = Math.pow(16 * Math.max(h, 0.01) / ref.b, 2), g = Di / (1 + t) / V, fx = g * v0, fy = g * v1, fz = g * v2;
@@ -579,6 +612,7 @@ function createEngine() {
     }
     out[0] = F0; out[1] = F1; out[2] = F2; // モーメントは機首 → 重心へ移す
     out[3] = F3 - (cg[1] * F2 - cg[2] * F1); out[4] = F4 - (cg[2] * F0 - cg[0] * F2); out[5] = F5 - (cg[0] * F1 - cg[1] * F0);
+    if (sym) out[1] = out[3] = out[5] = 0;
     if (info) { info.Di = Di; info.stall = stallA / wingA; }
     return out;
   }
@@ -612,8 +646,8 @@ function createEngine() {
     const CL = (F[0] * sa - F[2] * ca) / qS, CD = -(F[0] * ca + F[2] * sa) / qS;
     return { alpha: aDeg, V, CL, CD, CDi: info.Di / qS, CDv: CD - info.Di / qS, Cm: F[4] / (qS * veh.ref.c), stall: info.stall };
   }
-  function steady(veh, aDeg) { // 迎角を与えたときの定常滑空（速度は Re 依存のため反復）
-    let V = 5, c;
+  function steady(veh, aDeg, V0) { // 迎角を与えたときの定常滑空（速度は Re 依存のため反復）。V0: 近い迎角での速度が分かっていれば、そこから始める
+    let V = V0 > 1 && V0 < 20 ? V0 : 5, c;
     for (let i = 0; i < 10; i++) {
       c = coeffs(veh, aDeg, V);
       const n = clamp(Math.sqrt(veh.mass.m * G / (0.5 * veh.air.rho * veh.ref.S * Math.hypot(c.CL, c.CD))), 0.3, 60), done = Math.abs(n - V) < 1e-6;
@@ -627,11 +661,13 @@ function createEngine() {
   function findTrim(veh) { // Cm=0 かつ復元方向（dCm/dα<0）かつ揚力が正の点
     let prev = null;
     for (let a = -8; a <= TRIM_MAX; a++) {
-      const c = steady(veh, a);
+      const c = steady(veh, a, prev && prev.V);
       if (prev && prev.Cm > 0 && c.Cm <= 0) {
-        let lo = a - 1, hi = a;
-        for (let i = 0; i < 24; i++) { const m = (lo + hi) / 2; if (steady(veh, m).Cm > 0) lo = m; else hi = m; }
-        const t = steady(veh, (lo + hi) / 2); if (t.CL > 0.02) return t;
+        let lo = a - 1, hi = a, fl = prev.Cm, fh = c.Cm, V = c.V;
+        for (let i = 0; i < 40 && hi - lo > 6e-8; i++) { // はさみうち（直線で見当をつけ、縮まり方が遅いときは二分法）
+          const w = hi - lo, q = lo + w * fl / (fl - fh), e = Math.max(2e-8, 1e-4 * w), m = i % 3 === 2 || !(q > lo && q < hi) ? (lo + hi) / 2 : clamp(i % 3 ? (q - lo < hi - q ? q + e : q - e) : q, lo + 1e-8, hi - 1e-8), z = steady(veh, m, V); V = z.V; if (z.Cm > 0) { lo = m; fl = z.Cm; } else { hi = m; fh = z.Cm; }
+        }
+        const t = steady(veh, (lo + hi) / 2, V); if (t.CL > 0.02) return t;
       }
       prev = c;
     }
@@ -839,7 +875,7 @@ function createEngine() {
     }
     const c = d.clips; if (clipMass(d) > 0) { add('クリップ前端', c.x, 0, c.z); add('クリップ後端', c.x + c.len, 0, c.z); }
     let dist = 0, a = P[0], b = P[0];
-    for (let i = 0; i < P.length; i++) for (let j = i + 1; j < P.length; j++) { const p = P[i].p, q = P[j].p, D = Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]); if (D > dist + 1e-9) { dist = D; a = P[i]; b = P[j]; } }
+    for (let i = 0; i < P.length; i++) for (let j = i + 1; j < P.length; j++) { const p = P[i].p, q = P[j].p, u = p[0] - q[0], v = p[1] - q[1], w = p[2] - q[2]; if (u * u + v * v + w * w <= dist * dist) continue; const D = Math.hypot(u, v, w); if (D > dist + 1e-9) { dist = D; a = P[i]; b = P[j]; } }
     const r = k => { const u = P.map(o => o.p[k]); return Math.max(...u) - Math.min(...u); };
     return { dist, a, b, length: r(0), span: r(1), pts: P.map(o => o.p) };
   }
@@ -1018,6 +1054,7 @@ function createEngine() {
   }
 
   /* 目的関数（小さいほど良い）。o.con: {dist, massMin, smMin, smMax}
+   * o.veh: 同じ形の機体があれば、形の計算を使い回す。o.floor: これまでの最良の評価値。飛ばさなくても負けが決まるときは、飛行を計算せずに返す
    * o.robust: 0 なら公称条件の距離、N なら N 通りのばらつきの（平均 − 標準偏差） */
   function evaluate(d, o) {
     const C = o.con, R = { cost: 1e3, distance: 0 }, q = o.quality || 'fast';
@@ -1026,17 +1063,18 @@ function createEngine() {
       let pen = 2 * Math.max(0, e.dist - C.dist + 0.1); // 丸めで規定を超えないよう 0.1mm の余裕を取る
       for (const q of overlaps(d, 15)) pen += q.len; // 主翼と尾翼の重なり
       for (const p of d.parts) if (p.enabled && isS(p) && crossed(p)) pen += 20; // 輪郭がねじれて切り出せない形
-      const veh = buildVehicle(d, q), m = veh.mass.m * 1000, trim = findTrim(veh);
+      const build = q2 => (o.veh ? rebuild(o.veh, q2) : buildVehicle(q2, q)), veh = build(d), m = veh.mass.m * 1000, trim = findTrim(veh);
       pen += 5 * Math.max(0, C.massMin - m) + (trim ? 10 * Math.max(0, trim.stall - 0.05) : 15); // 失速したままの釣り合いは計算精度が低いので避ける
       const np = staticMargin(veh, trim);
       pen += 0.8 * (Math.max(0, C.smMin - np.sm) + Math.max(0, np.sm - C.smMax));
+      const reach = d.launch.mode === 'drop' ? 12 * d.launch.height + 2 + 30 * Math.abs(d.env.wind) : Infinity; if (o.floor > reach - pen) return Object.assign(R, { cost: pen - reach, sm: np.sm, mass: m, pen, skip: true }); // 滑空比 12 で飛んでも最良に届かない
       const key = o.metric === 'straight' ? 'straight' : 'distance', s0 = simulate(veh, { lite: true, coarse: true });
       let J = s0[key], mean = J, sd = 0;
       if (o.robust > 0) {
-        const v = []; for (let i = 0; i < o.robust; i++) v.push(simulate(buildVehicle(perturb(d, o.sigmas || SIGMAS, i + 1), q), { lite: true, coarse: true })[key]);
+        const v = []; for (let i = 0; i < o.robust; i++) v.push(simulate(build(perturb(d, o.sigmas || SIGMAS, i + 1)), { lite: true, coarse: true })[key]);
         mean = v.reduce((a, b) => a + b, 0) / v.length; sd = Math.sqrt(v.reduce((a, b) => a + (b - mean) ** 2, 0) / Math.max(1, v.length - 1)); J = mean - sd;
       }
-      Object.assign(R, { distance: s0[key], mean, sd, sm: np.sm, mass: m, pen, cost: -J + pen });
+      Object.assign(R, { distance: s0[key], mean, sd, sm: np.sm, mass: m, pen, cost: -J + pen }); if (o.keep) Object.assign(R, { veh, trim, nMax: s0.nMax });
     } catch (err) { R.error = err.message; }
     if (!isFinite(R.cost)) R.cost = 1e3;
     return R;
@@ -1155,7 +1193,7 @@ function createEngine() {
     fit: a => fit(a.design, a.flights, a.ids),
   };
 
-  return { ENGINES, MATERIALS, CLIPS, clipMass, TEMPLATES, vars, designV2, convertV2, newSurface, newBody, active, isS, mainBody, part, movePart, slice, chordAt, vRange, maxChord, frame, overlaps, r4, SIGMAS, FIT, NOCAL, G, D2R, defaultDesign, clone, air, buildStrips, buildVehicle, aero, tunnel, coeffs, steady, polar, findTrim, neutralPoint, modes, derivatives,
+  return { ENGINES, MATERIALS, CLIPS, clipMass, TEMPLATES, vars, designV2, convertV2, newSurface, newBody, active, isS, mainBody, part, movePart, slice, chordAt, vRange, maxChord, frame, overlaps, r4, SIGMAS, FIT, NOCAL, G, D2R, defaultDesign, clone, air, buildStrips, buildVehicle, rebuild, aero, tunnel, coeffs, steady, polar, findTrim, neutralPoint, modes, derivatives,
     simulate, launchSpeed, structure, extents, summary, perturb, getVar, setVar, links, crossed, changesBody, applyVars, evaluate, cmaes, fit, flightDesign, jobs, rng, eig, cf, path, interp, has };
 }
 if (typeof module !== 'undefined') module.exports = createEngine;
