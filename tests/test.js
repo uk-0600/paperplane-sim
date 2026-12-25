@@ -221,6 +221,7 @@ console.log('--- 2段の主翼（Prandtl の複葉理論との比較）');
   for (const g of [0.1, 0.2, 0.3]) check(`間隔が翼幅の ${g} 倍: 同じ揚力での誘導抗力（単葉を1とする）`, k(g * 180) / k1 / 2, (1 + (1 - 0.66 * g) / (1.05 + 3.7 * g)) / 2, 0.012); }
 
 console.log('--- 全形状の探索');
+const jobsDone = []; // 終わりを待つ試験
 { const SH = require('../js/shared.js')(E), X = require('../js/explore.js')(E), st = SH.cleanState(null), all = [0, 1, 2, 3, 4, 5], ctx = X.context(st, all, 0), other = SH.cleanState({ design: E.TEMPLATES.canard.make() });
   check('形の種類の数（主翼5 × 平面形5 × 尾翼18）', new Set(X.CATS.map((_, c) => X.label(c))).size, 450, 0);
   other.design.launch = E.clone(st.design.launch); const strip = c => { const q = E.clone(c); Object.assign(q.base, { name: '', clips: 0 }); return JSON.stringify(q); }; check('いまの設計の形を使わない', +(strip(X.context(other, all, 0)) === strip(ctx)), 1, 0);
@@ -241,6 +242,11 @@ console.log('--- 全形状の探索');
       const b = E.perturb(X.design(c, { u, t: [0.6, 0.7, 0.4, 0.5] }, ctx), E.SIGMAS, c), y = E.simulate(E.buildVehicle(b, 'fast'), { lite: true }).distance, z = E.simulate(E.rebuild(v, b), { lite: true }).distance; d2 = Math.max(d2, Math.abs(y - z));
     }
     check(`左右対称な飛行を右半分だけで計算したときの差（${n} 機） [m]`, d1, 0, 1e-6); check('　形の計算を使い回して作り直した機体との差 [m]', d2, 0, 1e-6); }
+  { // 探索の進め方（仕事を空いた順に渡す）。計算は軽い代わりのものを使い、結果の届く順をばらばらにする
+    const Q = X.start(ctx, { w: ['mono'] }, { on: true, every: 2, drop: 50, keep: 20 }), R = E.rng(3), seen = new Map(); let max = 0, short = 0;
+    const pool = { async stream(next, got) { const q = []; for (;;) { while (q.length < 7) { const j = next(); if (!j) break; q.push(j); } if (!q.length) break; max = Math.max(max, q.length); if (q.length < 7) short++; const j = q.splice(Math.floor(R.u() * q.length), 1)[0]; if (j.job === 'check') got(j, Array(j.arg.n).fill(10)); else { const k = j.arg.c + ':' + j.arg.u.join(); seen.set(k, (seen.get(k) || 0) + 1); got(j, { s: R.u() * 5, t: [0.5, 0.5, 0.5, 0.5], pen: 0 }); } } } };
+    const wait = X.run(Q, { pool, rounds: 4 }); jobsDone.push(wait.then(() => {
+      check('探索の進め方: 4周で評価した機体の数（90種類の2周 ＋ 45種類の2周 ＋ 磨き）', Q.n, 2 * 180 + 2 * 90 + 4 * 80, 0); check('　同じ形を2回計算しない', [...seen.values()].filter(v => v > 1).length, 0, 0); check('　周の途中で Worker を遊ばせない（最後の片付け以外）', short, 0, 14); check('　上位10機がすべて検証済み', X.rank(Q).slice(0, 10).filter(o => o.r.chk).length, 10, 0); check('　選ばなかった種類を計算しない', Q.cells.filter((q, c) => X.CATS[c].w !== 0 && q.n).length, 0, 0); })); }
   { const Q = X.start(ctx, { w: ['mono', 'bi'] }); check('主翼の選択（2 × 平面形5 × 尾翼18）', X.active(Q).length, 180, 0);
     const P = X.start(ctx), good = X.CATS.findIndex(q => q.w === 0 && q.p === 2 && q.t === 0), lone = X.CATS.findIndex(q => q.w === 4 && q.p === 0 && q.t === 16); P.round = 8;
     P.cells.forEach((q, c) => { q.n = 8; const near = X.CATS[c].w === 0 && X.CATS[c].p === 2; q.r = { u: [], t: [], pen: 0, s: c === good ? 0.8 : near ? 6 : c === lone ? 1.2 : 1 }; });
@@ -266,4 +272,4 @@ console.log('--- 最適化・合わせ込み');
 { check('ひな形は6種', +(Object.keys(E.TEMPLATES).join() === 'normal,flyingwing,flyingwing11,canard,vtail,twinfin'), 1, 0);
   for (const [k, elev, m] of [['normal', -45, 4.77], ['flyingwing', -56.85, 5.14], ['flyingwing11', -45, 10.24], ['canard', -45, 0.99], ['vtail', -45, 5.47], ['twinfin', -45, 5]]) { const t = E.TEMPLATES[k], d = t.make(); check(`ひな形「${t.label}」の投下角 [°]`, t.elev, elev, 0); d.launch.elev = t.elev; check('　飛距離 [m]', E.simulate(E.buildVehicle(d, 'std')).distance, m, 0.02); } }
 
-console.log(ng ? `\n${ng} 件失敗` : '\nすべて合格'); process.exit(ng ? 1 : 0);
+Promise.all(jobsDone).then(() => { console.log(ng ? `\n${ng} 件失敗` : '\nすべて合格'); process.exit(ng ? 1 : 0); }).catch(e => { console.error(e); process.exit(1); });

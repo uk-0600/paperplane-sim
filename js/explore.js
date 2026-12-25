@@ -160,32 +160,40 @@ function createExplorer(E) {
   function child(cell, c, n) { // いちばん良い形の寸法を少し変えたもの
     const r = E.rng(hash(c, n, 991)), fold = v => { v = ((v % 2) + 2) % 2; return v > 1 ? 2 - v : v; }, u = cell.r.u.slice(), m = 0.1 + 0.4 * r.u(); let k = 0; for (let i = 0; i < ND; i++) if (r.u() < m) { u[i] = +fold(u[i] + cell.sig * r.n()).toFixed(4); k++; } if (!k) { const i = Math.floor(r.u() * ND); u[i] = +fold(u[i] + cell.sig * r.n()).toFixed(4); } return u;
   }
-  /* 1周: 試している種類すべてで「全範囲から新しい形を1つ」と「その種類の最良の形を少し変えたもの1つ」を試す。続いて上位10種類を追加で磨き、別の乱数200通りで検証する */
+  /* 1周: 試している種類すべてで「全範囲から新しい形を1つ」と「その種類の最良の形を少し変えたもの1つ」を試す。続いて上位10種類を追加で磨き、別の乱数200通りで検証する。
+   * 仕事は1つずつ、空いた Worker にすぐ渡す（まとめて配ると、いちばん遅い1つを全員が待つため）。周の終わりも待たずに次の周へ進む */
   async function run(S, { pool, stopped = () => false, progress = () => {}, rounds = Infinity }) {
-    const step = Math.max(4, pool.n * 6), ctx = S.ctx; let t = Date.now(), done = 0;
-    const tick = () => { const n = Date.now(); S.sec += (n - t) / 1000; t = n; };
-    const work = async list => { // list: [種類, 新しい形か]
-      const jobs = list.map(([c, fresh], i) => { const q = S.cells[c]; return fresh || !q.r ? { c, u: sample(c, q.n++), t0: null, ctx, fresh: true } : { c, u: child(q, c, S.n + i), t0: q.r.t, ctx }; }), R = await pool.map('explore', jobs, () => { tick(); });
-      R.forEach((r, i) => { const j = jobs[i], q = S.cells[j.c]; S.n++; if (r.t && r.pen <= 0.05) S.ok++; const win = r.t && (!q.r || (fine(r) && !fine(q.r)) || (fine(r) === fine(q.r) && r.s > q.r.s)); if (win) q.r = { ...r, u: j.u }; if (!j.fresh) q.sig = clamp(q.sig * (win ? 1.4 : 0.95), 0.01, 0.3); }); tick();
-      const b = rank(S)[0]; if (b) { const v = +b.r.s.toFixed(3), best = S.cells.reduce((m, q) => (fine(q.r) ? Math.max(m, q.r.s) : m), v), h = S.hist[S.hist.length - 1]; if (!h || best > h[1] + 0.005) S.hist.push([S.n, best]); }
-      progress(S);
+    const ctx = S.ctx, checks = [], doing = new Set(); let t = Date.now(), shown = 0, done = 0, flying = 0, polish = null, end = false;
+    const tick = () => { const n = Date.now(); S.sec += (n - t) / 1000; t = n; if (n - shown > 200) { shown = n; progress(S); } };
+    const job = (c, fresh) => { const q = S.cells[c], n = S.n + flying++; return { job: 'explore', c, fresh: fresh || !q.r, arg: fresh || !q.r ? { c, u: sample(c, q.n++), t0: null, ctx } : { c, u: child(q, c, n), t0: q.r.t, ctx } }; };
+    const check = () => { // 上位10機のうち、まだのものを検証に回す
+      for (const { r, c } of rank(S).slice(0, 10)) if (!r.chk && !doing.has(r)) { doing.add(r); const d = design(c, r, ctx), o = { r, v: [], left: 20 }; for (let i = 0; i < 20; i++) checks.push({ job: 'check', o, i, arg: { design: d, sigmas: ctx.sigmas, from: 5001 + 10 * i, n: 10 } }); }
     };
-    while (!stopped() && done < rounds) {
-      S.todo = S.todo.filter(k => chosen(k >> 1, S.sel) && !S.cells[k >> 1].off); // 止めている間に外した種類を抜く
-      if (!S.todo.length) { const L = active(S).sort((a, b) => hash(a, S.round) - hash(b, S.round)); if (!L.length) throw new Error('試す種類がありません。種類を選ぶか、除外した種類を戻してください'); S.todo = [...L.map(c => 2 * c + 1), ...L.map(c => 2 * c)]; S.tot = S.todo.length; } // 種類×2 ＋ 新しい形なら1。順を散らし、途中で止めても偏らないようにする
-      while (S.todo.length && !stopped()) await work(S.todo.splice(0, step).map(k => [k >> 1, k % 2 === 1]));
-      if (S.todo.length) break;
-      const live = new Set(active(S)), top = rank(S).filter(o => live.has(o.c)).slice(0, 10).map(o => o.c); for (let i = 0; i < 8 && top.length && !stopped(); i++) await work(top.map(c => [c, false]));
-      for (const { r, c } of rank(S).slice(0, 10)) if (!r.chk && !stopped()) await verify(S, c, pool).then(() => { tick(); progress(S); });
-      if (stopped()) break; S.round++; done++; if (S.prune.on && S.round - S.cut >= S.prune.every) prune(S); progress(S);
-    }
-    tick(); return S;
+    const next = () => {
+      for (;;) {
+        if (stopped() || end) return !stopped() && checks.shift(); if (checks.length) return checks.shift();
+        if (S.todo.length) { const k = S.todo.shift(); return job(k >> 1, k % 2 === 1); }
+        if (polish === null) { const live = new Set(active(S)), top = rank(S).filter(o => live.has(o.c)).slice(0, 10).map(o => o.c); polish = Array.from({ length: 8 }, () => top).flat(); }
+        if (polish.length) return job(polish.shift(), false);
+        S.round++; done++; polish = null; if (S.prune.on && S.round - S.cut >= S.prune.every) prune(S); check(); if (done >= rounds) end = true; else fill();
+      }
+    };
+    const fill = () => {
+      S.todo = S.todo.filter(k => chosen(k >> 1, S.sel) && !S.cells[k >> 1].off); if (S.todo.length) return; // 止めている間に外した種類を抜く
+      const L = active(S).sort((a, b) => hash(a, S.round) - hash(b, S.round)); if (!L.length) throw new Error('試す種類がありません。種類を選ぶか、除外した種類を戻してください');
+      S.todo = [...L.map(c => 2 * c + 1), ...L.map(c => 2 * c)]; S.tot = S.todo.length; // 種類×2 ＋ 新しい形なら1。順を散らし、途中で止めても偏らないようにする
+    };
+    const got = (j, r) => {
+      if (j.job === 'check') { const { o } = j; o.v[j.i] = r.error ? Array(10).fill(0) : r; if (!--o.left) { const v = o.v.flat(), m = v.reduce((a, b) => a + b, 0) / v.length; o.r.chk = [+m.toFixed(3), +Math.sqrt(v.reduce((a, b) => a + (b - m) ** 2, 0) / (v.length - 1)).toFixed(3)]; } return tick(); }
+      const q = S.cells[j.c]; S.n++; flying--; if (r.t && r.pen <= 0.05) S.ok++;
+      const win = r.t && (!q.r || (fine(r) && !fine(q.r)) || (fine(r) === fine(q.r) && r.s > q.r.s)); if (win) q.r = { ...r, u: j.arg.u }; if (!j.fresh) q.sig = clamp(q.sig * (win ? 1.4 : 0.95), 0.01, 0.3);
+      if (win && fine(r)) { const h = S.hist[S.hist.length - 1], v = +r.s.toFixed(3); if (!h || v > h[1] + 0.005) S.hist.push([S.n, v]); } tick();
+    };
+    if (rounds > 0) { fill(); await pool.stream(next, got); if (!stopped()) { end = true; check(); await pool.stream(next, got); } } // 最後の周は、終わってから上位に入ったものも検証する
+    tick(); progress(S); return S;
   }
-  async function verify(S, c, pool) { // 探索に使っていない乱数200通り
-    const r = S.cells[c].r, d = design(c, r, S.ctx), o = await pool.map('mc', Array.from({ length: 200 }, (_, i) => ({ design: d, sigmas: S.ctx.sigmas, seed: 5001 + i }))), v = o.map(x => x.distance || 0), m = v.reduce((a, b) => a + b, 0) / v.length;
-    r.chk = [+m.toFixed(3), +Math.sqrt(v.reduce((a, b) => a + (b - m) ** 2, 0) / (v.length - 1)).toFixed(3)];
-  }
+  const checkJob = a => Array.from({ length: a.n }, (_, i) => E.jobs.mc({ design: a.design, sigmas: a.sigmas, seed: a.from + i }).distance || 0); // 探索に使っていない乱数での検証
   const valid = S => !!(S && S.v === 1 && S.ctx && Array.isArray(S.cells) && S.cells.length === CATS.length && S.cells.every(q => q && (!q.r || (Array.isArray(q.r.u) && q.r.u.length === ND && Array.isArray(q.r.t))))); // 保存した記録を読めるか
-  return { PRUNE, everything, chosen, active, promise, prune, setOff, upgrade, WINGS, PLANS, TAILS, CATS, STOCK, DIMS, label, sample, shape, design, trial, context, start, run, rank, value, fine, verify, valid, jobs: { explore: trial } };
+  return { PRUNE, everything, chosen, active, promise, prune, setOff, upgrade, WINGS, PLANS, TAILS, CATS, STOCK, DIMS, label, sample, shape, design, trial, context, start, run, rank, value, fine, valid, jobs: { explore: trial, check: checkJob } };
 }
 if (typeof module !== 'undefined') module.exports = createExplorer;

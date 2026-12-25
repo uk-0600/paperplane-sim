@@ -66,7 +66,9 @@ function createShared(E) {
       ws = Array.from({ length: n }, () => { const w = new Worker(url); w.onmessage = m => { const p = wait.get(m.data.id); wait.delete(m.data.id); m.data.e ? p.no(new Error(m.data.e)) : p.ok(m.data.r); }; return w; });
     }
     const run = (w, job, arg) => new Promise((ok, no) => { wait.set(++id, { ok, no }); w.postMessage({ id, job, arg }); });
-    return { n, async map(job, args, prog) { start(); const out = new Array(args.length); let k = 0, done = 0; await Promise.all(ws.map(async w => { while (k < args.length) { const i = k++; out[i] = await run(w, job, args[i]).catch(e => ({ error: e.message })); done++; if (prog) prog(done, args.length); } })); return out; } };
+    return { n, async map(job, args, prog) { start(); const out = new Array(args.length); let k = 0, done = 0; await Promise.all(ws.map(async w => { while (k < args.length) { const i = k++; out[i] = await run(w, job, args[i]).catch(e => ({ error: e.message })); done++; if (prog) prog(done, args.length); } })); return out; },
+      // 仕事を1つずつ取り出し、空いた Worker にすぐ渡す。next() は { job, arg } か、もうなければ偽を返す。計算中の結果しだいで仕事が増えることがあるので、空いた Worker にも結果が届くたびに聞き直す
+      stream(next, got) { start(); return new Promise((ok, no) => { const idle = [...ws]; let busy = 0, dead = false; const feed = () => { try { while (!dead && idle.length) { const j = next(); if (!j) break; const w = idle.pop(); busy++; run(w, j.job, j.arg).catch(e => ({ error: e.message })).then(r => { busy--; idle.push(w); got(j, r); feed(); }).catch(e => { dead = true; no(e); }); } if (!busy && !dead) ok(); } catch (e) { dead = true; no(e); } }; feed(); }); } };
   };
 
   // ------------------------------------------------------------------ 入力項目
